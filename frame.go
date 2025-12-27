@@ -51,6 +51,23 @@ const (
 )
 
 const (
+	// closeTypeFull indicates a full close:
+	// the peer will neither read from nor write to this stream anymore.
+	// This matches the original smux FIN semantics.
+	closeTypeFull = 0
+
+	// closeTypeRead indicates a half-close:
+	// the sender will no longer read from this stream.
+	// The receiver should stop writing.
+	closeTypeRead = 1
+
+	// closeTypeWrite indicates a half-close:
+	// the sender will no longer write to this stream.
+	// The receiver should eventually observe EOF after buffered data is consumed.
+	closeTypeWrite = 2
+)
+
+const (
 	sizeOfVer    = 1
 	sizeOfCmd    = 1
 	sizeOfLength = 2

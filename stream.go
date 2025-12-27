@@ -72,6 +72,15 @@ type stream struct {
 	peerConsumed uint32        // num of bytes the peer has consumed
 	peerWindow   uint32        // peer window, initialized to 256KB, updated by peer
 	chUpdate     chan struct{} // notify of remote data consuming and window update
+
+	selfCloseRead  atomic.Bool   // local has closed the read side
+	selfCloseWrite atomic.Bool   // local has closed the write side
+	peerCloseRead  atomic.Bool   // peer has closed its read side; local writes should fail
+	peerCloseWrite atomic.Bool   // peer has closed its write side; local reads will eventually see EOF
+	chReadClosed   chan struct{} // signals that the local read side is closed
+	readCloseOnce  sync.Once     // ensures chReadClosed is closed exactly once
+	chWriteClosed  chan struct{} // signals that the local write side is closed
+	writeCloseOnce sync.Once     // ensures chWriteClosed is closed exactly once
 }
 
 // newStream initializes and returns a new Stream.
@@ -85,6 +94,8 @@ func newStream(id uint32, frameSize int, sess *Session) *stream {
 	s.sess = sess
 	s.die = make(chan struct{})
 	s.chFinEvent = make(chan struct{})
+	s.chReadClosed = make(chan struct{})
+	s.chWriteClosed = make(chan struct{})
 	s.peerWindow = initialPeerWindow // set to initial window size
 
 	return s
@@ -97,6 +108,9 @@ func (s *stream) ID() uint32 {
 
 // Read reads data from the stream into the provided buffer.
 func (s *stream) Read(b []byte) (n int, err error) {
+	if s.selfCloseRead.Load() {
+		return 0, io.EOF
+	}
 	for {
 		switch s.sess.config.Version {
 		case 2:
@@ -106,6 +120,17 @@ func (s *stream) Read(b []byte) (n int, err error) {
 		}
 
 		if err != ErrWouldBlock {
+			// If the peer has half-closed its write side and there is no buffered data left,
+			// mark this stream as read-closed so Read can return EOF.
+			if s.peerCloseWrite.Load() {
+				s.bufferLock.Lock()
+				defer s.bufferLock.Unlock()
+				if len(s.buffers) == 0 {
+					s.readCloseOnce.Do(func() {
+						close(s.chReadClosed)
+					})
+				}
+			}
 			return n, err
 		}
 
@@ -318,6 +343,13 @@ func (s *stream) writeToV2(w io.Writer) (n int64, err error) {
 
 // sendWindowUpdate sends a window update command to the peer.
 func (s *stream) sendWindowUpdate(consumed uint32) error {
+	// sendWindowUpdate reports consumed bytes to the peer.
+	// If the local read side has been closed, no further window updates are sent,
+	// since the application will not consume more data.
+	if s.selfCloseRead.Load() {
+		return nil
+	}
+
 	var timer *time.Timer
 	var deadline <-chan time.Time
 	if d, ok := s.readDeadline.Load().(time.Time); ok && !d.IsZero() {
@@ -348,6 +380,17 @@ func (s *stream) waitRead() error {
 	select {
 	case <-s.chReaderWakeup: // notify some data has arrived, or closed
 		return nil
+	case <-s.chReadClosed:
+		// Local read side is closed.
+		// - If this stream was locally CloseRead(), discard any buffered data immediately and return EOF.
+		// - If this stream was closed due to peer CloseWrite(), chReadClosed is only closed
+		//   after all buffered data has been read; thus buffered data is preserved until then.
+		s.bufferLock.Lock()
+		defer s.bufferLock.Unlock()
+		if len(s.buffers) > 0 {
+			s.buffers = nil // discard remaining buffered data (local CloseRead case)
+		}
+		return io.EOF
 	case <-s.chFinEvent:
 		// BUGFIX(xtaci): Fix for https://github.com/xtaci/smux/issues/82
 		s.bufferLock.Lock()
@@ -373,6 +416,9 @@ func (s *stream) waitRead() error {
 // Note that the behavior when multiple goroutines write concurrently is not deterministic,
 // frames may interleave in random way.
 func (s *stream) Write(b []byte) (n int, err error) {
+	if s.selfCloseWrite.Load() || s.peerCloseRead.Load() {
+		return 0, io.EOF
+	}
 	switch s.sess.config.Version {
 	case 2:
 		return s.writeV2(b)
@@ -391,6 +437,9 @@ func (s *stream) writeV1(b []byte) (n int, err error) {
 	// check if stream has closed
 	select {
 	case <-s.chFinEvent: // passive closing
+		return 0, io.EOF
+	case <-s.chWriteClosed:
+		// Write side is closed (either due to local CloseWrite or peer CloseRead)
 		return 0, io.EOF
 	case <-s.die:
 		return 0, io.ErrClosedPipe
@@ -438,6 +487,9 @@ func (s *stream) writeV2(b []byte) (n int, err error) {
 	// check if stream has closed
 	select {
 	case <-s.chFinEvent:
+		return 0, io.EOF
+	case <-s.chWriteClosed:
+		// Write side is closed (either due to local CloseWrite or peer CloseRead)
 		return 0, io.EOF
 	case <-s.die:
 		return 0, io.ErrClosedPipe
@@ -532,6 +584,9 @@ func (s *stream) writeV2(b []byte) (n int, err error) {
 		case <-s.chWriterWakeup: // wakeup
 		case <-s.chFinEvent:
 			return 0, io.EOF
+		case <-s.chWriteClosed:
+			// Write side is closed (either due to local CloseWrite or peer CloseRead)
+			return 0, io.EOF
 		case <-s.die:
 			return sent, io.ErrClosedPipe
 		case <-deadline:
@@ -564,6 +619,50 @@ func (s *stream) Close() error {
 
 	_, err := s.sess.writeFrameInternal(f, timer.C, CLSDATA) // NOTE(x): use data channel, EOF as data.
 	s.sess.streamClosed(s.id)
+	return err
+}
+
+// CloseRead closes the local read side of the stream.
+// Notify the peer that no more data will be read.
+// Any further reads on this stream will return EOF.
+func (s *stream) CloseRead() error {
+	if !s.selfCloseRead.CompareAndSwap(false, true) {
+		return io.ErrClosedPipe
+	}
+
+	s.readCloseOnce.Do(func() {
+		close(s.chReadClosed)
+	})
+
+	frame := newFrame(byte(s.sess.config.Version), cmdFIN, s.id)
+	frame.data = make([]byte, 2)
+	binary.LittleEndian.PutUint16(frame.data, closeTypeRead)
+
+	timer := time.NewTimer(openCloseTimeout)
+	defer timer.Stop()
+	_, err := s.sess.writeFrameInternal(frame, timer.C, CLSDATA)
+	return err
+}
+
+// CloseWrite closes the local write side of the stream.
+// Notify the peer that no more data will be written.
+// Any further writes on this stream will return EOF.
+func (s *stream) CloseWrite() error {
+	if !s.selfCloseWrite.CompareAndSwap(false, true) {
+		return io.ErrClosedPipe
+	}
+
+	s.writeCloseOnce.Do(func() {
+		close(s.chWriteClosed)
+	})
+
+	frame := newFrame(byte(s.sess.config.Version), cmdFIN, s.id)
+	frame.data = make([]byte, 2)
+	binary.LittleEndian.PutUint16(frame.data, closeTypeWrite)
+
+	timer := time.NewTimer(openCloseTimeout)
+	defer timer.Stop()
+	_, err := s.sess.writeFrameInternal(frame, timer.C, CLSDATA)
 	return err
 }
 
@@ -679,11 +778,38 @@ func (s *stream) update(consumed uint32, window uint32) {
 	}
 }
 
-// mark this stream has been closed in protocol, i.e. receive EOF
-func (s *stream) fin() {
-	s.finEventOnce.Do(func() {
-		close(s.chFinEvent)
-	})
+// fin handles a FIN frame received from the peer.
+// closeTypeFull: both read and write closed (full close)
+// closeTypeRead: peer has closed its read side (local Write will fail)
+// closeTypeWrite: peer has closed its write side (local Read will see EOF)
+func (s *stream) fin(closeType uint16) {
+	switch closeType {
+	case closeTypeFull:
+		// Full close: mark stream as fully closed, unblock all readers and writers.
+		s.finEventOnce.Do(func() {
+			close(s.chFinEvent)
+		})
+	case closeTypeRead:
+		// Peer has closed its read side (local Write should fail)
+		s.peerCloseRead.Store(true)
+		s.writeCloseOnce.Do(func() {
+			close(s.chWriteClosed)
+		})
+	case closeTypeWrite:
+		// Peer has closed its write side, so local Read should eventually see EOF.
+		s.peerCloseWrite.Store(true)
+		// Only close chReadClosed if all buffered data has been consumed.
+		// Reason: even though the peer will not send more data, there may still be
+		// data remaining in the local buffers that must be read first.
+		// Closing chReadClosed before buffers are empty would cause premature EOF.
+		s.bufferLock.Lock()
+		defer s.bufferLock.Unlock()
+		if len(s.buffers) == 0 {
+			s.readCloseOnce.Do(func() {
+				close(s.chReadClosed)
+			})
+		}
+	}
 }
 
 // stopTimer stops the supplied timer and drains its channel if needed.

@@ -435,7 +435,8 @@ func (s *Session) recvLoop() {
 		case cmdFIN: // stream closing
 			s.streamLock.Lock()
 			if stream, ok := s.streams[sid]; ok {
-				stream.fin() // fin unblocks the readers and writers
+				// NOTE: Length field of FIN frame is reused to indicate half-close type
+				stream.fin(hdr.Length()) // fin unblocks the readers and writers
 			}
 			s.streamLock.Unlock()
 
@@ -595,6 +596,15 @@ EVENT_LOOP:
 				buf[1] = request.frame.cmd
 				binary.LittleEndian.PutUint16(buf[2:], uint16(len(request.frame.data)))
 				binary.LittleEndian.PutUint32(buf[4:], request.frame.sid)
+
+				// For cmdFIN, the length field is normally zero.
+				// We extend the protocol by encoding half-close semantics
+				// in the length field when exactly 2 bytes of data are provided.
+				// Older peers will treat this as a full close.
+				if request.frame.cmd == cmdFIN && len(request.frame.data) == 2 {
+					copy(buf[2:], request.frame.data[:2])
+					request.frame.data = nil
+				}
 
 				// support for scatter-gather I/O
 				if len(vec) > 0 {
